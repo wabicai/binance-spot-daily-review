@@ -1,5 +1,6 @@
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -57,7 +58,7 @@ def test_run_codex_degrades_to_deterministic_hold(monkeypatch, tmp_path):
         calls.append((cmd, kwargs))
         return subprocess.CompletedProcess(cmd, 1, stdout="正在搜索新闻", stderr="")
 
-    monkeypatch.setattr(codex_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_review, "_run_codex_process", fake_run)
 
     result = codex_review.run_codex("测试提示词", tmp_path / "decision.json")
 
@@ -90,7 +91,7 @@ def test_run_codex_retries_transient_provider_failure(monkeypatch, tmp_path):
             json.dump(payload, handle, ensure_ascii=False)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(codex_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_review, "_run_codex_process", fake_run)
     monkeypatch.setattr(codex_review.time, "sleep", lambda seconds: None)
 
     assert codex_review.run_codex("测试提示词", tmp_path / "decision.json") == payload
@@ -106,7 +107,7 @@ def test_run_codex_prefers_last_message_file(monkeypatch, tmp_path):
             json.dump(payload, handle, ensure_ascii=False)
         return subprocess.CompletedProcess(cmd, 0, stdout="中间进度文本", stderr="")
 
-    monkeypatch.setattr(codex_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_review, "_run_codex_process", fake_run)
 
     assert codex_review.run_codex("测试提示词", tmp_path / "decision.json") == payload
 
@@ -138,7 +139,7 @@ def test_run_codex_degrades_when_model_returns_invalid_decision(monkeypatch, tmp
             json.dump(payload, handle, ensure_ascii=False)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(codex_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_review, "_run_codex_process", fake_run)
 
     result = codex_review.run_codex("测试提示词", tmp_path / "decision.json")
 
@@ -159,7 +160,7 @@ def test_busy_model_switches_before_retrying(monkeypatch, tmp_path, error):
         if len(models) == 1:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=error)
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_decision_payload()), stderr="")
-    monkeypatch.setattr(codex_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_review, "_run_codex_process", fake_run)
     monkeypatch.setattr(codex_review.time, "sleep", lambda _: pytest.fail("must switch before waiting"))
     assert codex_review.run_codex("probe", tmp_path / "decision.json") == _decision_payload()
     assert models == list(codex_review.CODEX_MODELS[:2])
@@ -170,7 +171,7 @@ def test_all_providers_retry_once_then_hold(monkeypatch, tmp_path):
     def fake_run(cmd, **kwargs):
         models.append(cmd[cmd.index("--model") + 1])
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: model at capacity")
-    monkeypatch.setattr(codex_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_review, "_run_codex_process", fake_run)
     monkeypatch.setattr(codex_review.time, "sleep", delays.append)
     result = codex_review.run_codex("probe", tmp_path / "decision.json")
     assert result["decisions"] == []
@@ -188,7 +189,7 @@ def test_search_error_retries_with_search_explicitly_disabled(monkeypatch, tmp_p
         if "--search" in cmd:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: web_search tool unavailable")
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_decision_payload()), stderr="")
-    monkeypatch.setattr(codex_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_review, "_run_codex_process", fake_run)
     monkeypatch.setattr(codex_review.time, "sleep", lambda _: None)
     assert codex_review.run_codex("probe", tmp_path / "decision.json") == _decision_payload()
     assert len(calls) == 2
@@ -208,7 +209,7 @@ def test_offline_fallback_rejects_increased_exposure(monkeypatch, tmp_path):
         if "--search" in cmd:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: web_search unavailable")
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
-    monkeypatch.setattr(codex_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_review, "_run_codex_process", fake_run)
     monkeypatch.setattr(codex_review.time, "sleep", lambda _: None)
     result = codex_review.run_codex("probe", tmp_path / "decision.json")
     assert result["decisions"] == []
@@ -222,7 +223,7 @@ def test_timeout_tries_other_model_and_preserves_diagnostic(monkeypatch, tmp_pat
         if len(calls) == 1:
             raise subprocess.TimeoutExpired(cmd, kwargs["timeout"], output=b"partial", stderr=b"timeout")
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_decision_payload()), stderr="")
-    monkeypatch.setattr(codex_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_review, "_run_codex_process", fake_run)
     assert codex_review.run_codex("probe", tmp_path / "decision.json") == _decision_payload()
     assert calls[0][calls[0].index("--model") + 1] != calls[1][calls[1].index("--model") + 1]
     assert "partial" in (tmp_path / "decision_raw_online_1.txt").read_text()
@@ -237,7 +238,7 @@ def test_total_deadline_stops_attempts(monkeypatch, tmp_path):
         calls.append(kwargs["timeout"])
         clock[0] += kwargs["timeout"]
         raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
-    monkeypatch.setattr(codex_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_review, "_run_codex_process", fake_run)
     result = codex_review.run_codex("probe", tmp_path / "decision.json")
     assert calls == [5]
     assert result["decisions"] == []
@@ -247,7 +248,26 @@ def test_total_deadline_stops_attempts(monkeypatch, tmp_path):
 def test_missing_codex_returns_safe_hold(monkeypatch, tmp_path):
     def fake_run(cmd, **kwargs):
         raise FileNotFoundError("codex")
-    monkeypatch.setattr(codex_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(codex_review, "_run_codex_process", fake_run)
     result = codex_review.run_codex("probe", tmp_path / "decision.json")
     assert result["decisions"] == []
     assert "Codex CLI unavailable" in result["summary"]
+
+
+
+def test_timeout_kills_launcher_and_child_process_group(tmp_path):
+    import os
+    import sys
+    import time
+    pid_file = tmp_path / "child.pid"
+    child_code = "import os,time; from pathlib import Path; Path(" + repr(str(pid_file)) + ").write_text(str(os.getpid())); time.sleep(30)"
+    launcher_code = "import subprocess,sys,time; subprocess.Popen([sys.executable, '-c', " + repr(child_code) + "]); time.sleep(30)"
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        codex_review._run_codex_process(
+            [sys.executable, "-c", launcher_code], timeout=1, env=os.environ.copy(),
+        )
+    assert time.monotonic() - started < 5
+    child_pid = int(pid_file.read_text())
+    stat = Path(f"/proc/{child_pid}/stat")
+    assert not stat.exists() or stat.read_text().split()[2] == "Z"

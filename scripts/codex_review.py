@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -240,6 +241,24 @@ def _is_transient_provider_error(stderr: str) -> bool:
     return any(marker in normalized for marker in TRANSIENT_PROVIDER_ERRORS)
 
 
+def _run_codex_process(cmd: list[str], *, timeout: float, env: dict) -> subprocess.CompletedProcess:
+    # The CLI uses a Node launcher; kill its entire process group on timeout.
+    with subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = process.communicate()
+            raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr)
+        return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+
 def run_codex(prompt: str, out: Path) -> dict:
     codex_bin = os.environ.get("CODEX_BIN", "codex")
     codex_home = os.environ.get("CODEX_REVIEW_HOME", str(Path.home() / ".codex-review"))
@@ -295,7 +314,7 @@ def run_codex(prompt: str, out: Path) -> dict:
         ])
         print(f"[review] {attempt_name}: model={model}, search={enable_search}", file=sys.stderr)
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=codex_env)
+            result = _run_codex_process(cmd, timeout=timeout, env=codex_env)
         except subprocess.TimeoutExpired as exc:
             stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout or ""
             stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr or ""
