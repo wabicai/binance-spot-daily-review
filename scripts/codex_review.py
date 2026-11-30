@@ -20,12 +20,27 @@ OUTPUT_SCHEMA = ROOT / "config" / "codex_decision_schema.json"
 
 VALID_ACTIONS = {"build", "add", "reduce", "close", "stop_loss", "hold"}
 VALID_SIDES = {"long", "short"}
-CODEX_TIMEOUT_SECONDS = 120
-CODEX_RETRY_DELAYS_SECONDS = (30, 60)
+CODEX_TIMEOUT_SECONDS = 90
+CODEX_TOTAL_TIMEOUT_SECONDS = 480
+CODEX_RETRY_DELAYS_SECONDS = (10,)
+CODEX_MODELS = (
+    "gpt-6.1-sol",
+    "gpt-6.2-sol",
+    "devin/claude-fable-5-2",
+    "devin/gemini-4-carbon",
+    "deepseek-v4.1-flash",
+)
 TRANSIENT_PROVIDER_ERRORS = (
     "503 service unavailable",
     "server_is_overloaded",
     "auth_unavailable",
+    "429",
+    "at capacity",
+    "usage_limit_reached",
+    "connection reset",
+    "connection refused",
+    "connection closed",
+    "timed out",
 )
 
 
@@ -231,88 +246,104 @@ def run_codex(prompt: str, out: Path) -> dict:
     codex_env = os.environ.copy()
     codex_env["CODEX_HOME"] = codex_home
     attempts = [
-        ("online", True, prompt, CODEX_TIMEOUT_SECONDS),
+        (f"online_{index + 1}", model, True, False)
+        for index, model in enumerate(CODEX_MODELS)
     ]
     failures = []
-
     last_raw_path = None
-    for attempt_name, enable_search, attempt_prompt, timeout in attempts:
-        attempt_number = 0
-        while True:
-            raw_name = attempt_name if attempt_number == 0 else f"{attempt_name}_retry"
-            raw_path = _attempt_raw_path(out, raw_name)
-            last_raw_path = raw_path
-            raw_path.unlink(missing_ok=True)
-            cmd = [codex_bin]
-            if enable_search:
-                cmd.append("--search")
-            cmd.extend([
-                "exec",
-                "--ephemeral",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "-C",
-                str(out.parent),
-                "--output-schema",
-                str(OUTPUT_SCHEMA),
-                "--output-last-message",
-                str(raw_path),
-                attempt_prompt,
-            ])
-            try:
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=codex_env)
-            except subprocess.TimeoutExpired as exc:
-                stdout = exc.stdout if isinstance(exc.stdout, str) else ""
-                stderr = exc.stderr if isinstance(exc.stderr, str) else ""
-                _write_attempt_diagnostic(
-                    raw_path,
-                    last_message="",
-                    stdout=stdout,
-                    stderr=stderr,
-                )
-                failures.append(f"{raw_name} timed out after {timeout}s")
-                break
+    deadline = time.monotonic() + CODEX_TOTAL_TIMEOUT_SECONDS
 
-            last_message = raw_path.read_text(encoding="utf-8") if raw_path.exists() else ""
-            _write_attempt_diagnostic(
-                raw_path,
-                last_message=last_message,
-                stdout=result.stdout,
-                stderr=result.stderr,
+    # Try other providers before retrying a busy provider. Each model gets at most one retry.
+    for attempt_name, model, enable_search, is_retry in attempts:
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            failures.append("total review timeout reached")
+            break
+        if is_retry:
+            delay = CODEX_RETRY_DELAYS_SECONDS[0] + sum(str(out.parent).encode("utf-8")) % 7
+            if remaining <= delay + 1:
+                failures.append("total review timeout reached before retry")
+                break
+            time.sleep(delay)
+        timeout = min(CODEX_TIMEOUT_SECONDS, deadline - time.monotonic())
+        if timeout <= 1:
+            failures.append("total review timeout reached")
+            break
+        raw_path = _attempt_raw_path(out, attempt_name)
+        last_raw_path = raw_path
+        raw_path.unlink(missing_ok=True)
+        cmd = [codex_bin]
+        attempt_prompt = prompt
+        if enable_search:
+            cmd.append("--search")
+        else:
+            cmd.extend(["-c", 'web_search="disabled"'])
+            attempt_prompt += (
+                "\n本轮联网搜索不可用，禁止调用任何搜索工具，禁止编造新闻和来源。"
+                "只允许 hold/reduce/close/stop_loss，禁止 build/add。"
             )
-            if result.returncode != 0:
-                failures.append(f"{raw_name} exited {result.returncode} without a valid final JSON")
-                if (
-                    attempt_number < len(CODEX_RETRY_DELAYS_SECONDS)
-                    and _is_transient_provider_error(result.stderr)
-                ):
-                    retry_delay = CODEX_RETRY_DELAYS_SECONDS[attempt_number] + (
-                        sum(str(out.parent).encode("utf-8")) % 7
-                    )
-                    print(
-                        f"[warn] {attempt_name} hit a transient provider error; retrying in "
-                        f"{retry_delay}s",
-                        file=sys.stderr,
-                    )
-                    time.sleep(retry_delay)
-                    attempt_number += 1
-                    continue
-                break
-            try:
-                payload = extract_json_object(last_message or result.stdout)
-                return validate_decision_payload(payload)
-            except Exception as exc:
-                failures.append(f"{raw_name} returned an invalid decision: {exc}")
-                break
+        cmd.extend([
+            "exec",
+            "--model", model,
+            "--ephemeral",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+            "-C", str(out.parent),
+            "--output-schema", str(OUTPUT_SCHEMA),
+            "--output-last-message", str(raw_path),
+            attempt_prompt,
+        ])
+        print(f"[review] {attempt_name}: model={model}, search={enable_search}", file=sys.stderr)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=codex_env)
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout or ""
+            stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr or ""
+            _write_attempt_diagnostic(raw_path, last_message="", stdout=stdout, stderr=stderr)
+            failures.append(f"{model} {attempt_name} timed out after {timeout:.0f}s")
+            if not is_retry:
+                attempts.append((attempt_name + "_offline_retry", model, False, True))
+            continue
+        except OSError as exc:
+            _write_attempt_diagnostic(raw_path, last_message="", stdout="", stderr=str(exc))
+            failures.append(f"Codex CLI unavailable: {type(exc).__name__}")
+            break
+
+        last_message = raw_path.read_text(encoding="utf-8") if raw_path.exists() else ""
+        _write_attempt_diagnostic(
+            raw_path, last_message=last_message, stdout=result.stdout, stderr=result.stderr,
+        )
+        if result.returncode != 0:
+            errors = [line for line in result.stderr.splitlines() if line.startswith("ERROR:")]
+            reason = errors[-1][:200] if errors else f"exit {result.returncode}"
+            failures.append(f"{model} {attempt_name}: {reason}")
+            print(f"[warn] {model} failed: {reason}; trying next fallback", file=sys.stderr)
+            search_failed = any(marker in result.stderr.lower() for marker in (
+                "web_search", "web search", "search tool", "search unavailable",
+            ))
+            if not is_retry and (search_failed or _is_transient_provider_error(result.stderr)):
+                retry_search = enable_search and not search_failed
+                suffix = "_retry" if retry_search else "_offline_retry"
+                attempts.append((attempt_name + suffix, model, retry_search, True))
+            continue
+        try:
+            payload = validate_decision_payload(extract_json_object(last_message or result.stdout))
+            if not enable_search and any(item["action"] in {"build", "add"} for item in payload["decisions"]):
+                raise ValueError("offline fallback cannot build/add without verified news")
+            print(f"[review] succeeded: model={model}, search={enable_search}", file=sys.stderr)
+            return payload
+        except (ValueError, TypeError, KeyError) as exc:
+            failures.append(f"{model} {attempt_name} returned an invalid decision: {exc}")
+            print(f"[warn] {model} returned an invalid decision: {exc}; trying next fallback", file=sys.stderr)
 
     failure_summary = "; ".join(failures)
-    diagnostics_path = last_raw_path or _attempt_raw_path(out, "online")
+    diagnostics_path = last_raw_path or _attempt_raw_path(out, "online_1")
     print(
         f"[warn] codex review degraded to deterministic hold: {failure_summary}; "
         f"diagnostics: {diagnostics_path}",
         file=sys.stderr,
     )
-    return deterministic_hold(failure_summary)
+    return deterministic_hold(failure_summary[-220:])
 
 
 def default_positions() -> dict:

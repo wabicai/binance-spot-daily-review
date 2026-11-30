@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "as_of",
+    "summary",
+    "decisions"
+  ],
+  "properties": {
+    "as_of": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 300
+    },
+    "decisions": {
+      "type": "array",
+      "maxItems": 30,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "symbol",
+          "action",
+          "target_weight_pct",
+          "max_order_usdt",
+          "stop_loss_price",
+          "side",
+          "confidence",
+          "technical_reason",
+          "fundamental_reason",
+          "news_reason",
+          "sources"
+        ],
+        "properties": {
+          "symbol": {
+            "type": "string",
+            "pattern": "^[A-Z0-9]+USDT$"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "build",
+              "add",
+              "reduce",
+              "close",
+              "stop_loss",
+              "hold"
+            ]
+          },
+          "target_weight_pct": {
+            "type": "number",
+            "minimum": 0
+          },
+          "max_order_usdt": {
+            "type": "number",
+            "minimum": 0
+          },
+          "stop_loss_price": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "long",
+              "short"
+            ]
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "technical_reason": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "fundamental_reason": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "news_reason": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "sources": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,14 @@
+# 自动复盘使用隔离配置，避免加载交互式 Codex 的插件、MCP 和钩子。
+# 生产环境实际生效的是 ~/.codex-review/config.toml；API token 只放在那份私有配置和 auth.json 里。
+model = "gpt-6.1-sol"
+model_provider = "onework_launcher_proxy_260226"
+model_reasoning_effort = "low"
+approval_policy = "never"
+sandbox_mode = "read-only"
+
+[model_providers.onework_launcher_proxy_260226]
+name = "OneWorkLauncherProxy"
+base_url = "https://llm-api.onekeytest.com/v1"
+wire_api = "responses"
+requires_openai_auth = false
+env_key = "OPENAI_API_KEY"
