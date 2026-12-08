@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = ROOT / "reports" / "latest_market_intel.json"
 DEFAULT_CACHE = ROOT / "cache" / "latest.json"
 
-USER_AGENT = "binance-spot-daily-review/1.0"
+USER_AGENT = "Mozilla/5.0 (compatible; binance-spot-daily-review/1.0)"
 HTTP_TIMEOUT = 8
 BENCHMARK_FUTURES_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT")
 MACRO_KEYWORDS = (
@@ -35,7 +35,7 @@ def _http_get_text(url: str, timeout: float = HTTP_TIMEOUT) -> str:
         url,
         headers={
             "User-Agent": USER_AGENT,
-            "Accept": "application/json, application/xml, text/xml, */*",
+            "Accept": "*/*",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
