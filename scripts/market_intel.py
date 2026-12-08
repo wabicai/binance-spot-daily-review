@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = ROOT / "reports" / "latest_market_intel.json"
 DEFAULT_CACHE = ROOT / "cache" / "latest.json"
 
-USER_AGENT = "Mozilla/5.0 (compatible; binance-spot-daily-review/1.0)"
+USER_AGENT = "binance-spot-daily-review/1.0"
 HTTP_TIMEOUT = 8
 BENCHMARK_FUTURES_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT")
 MACRO_KEYWORDS = (
@@ -173,7 +173,7 @@ def fetch_rss_news(source_name: str, url: str, limit: int = 8) -> list[dict[str,
 
 
 def fetch_binance_announcements(limit: int = 8) -> list[dict[str, str]]:
-    url = "https://www.binance.com/bapi/composite/v1/public/cms/article/list/query?type=1&pageNo=1&pageSize=6"
+    url = "https://www.binance.com/bapi/composite/v1/public/cms/article/list/query?type=1&pageNo=1&pageSize=5"
     raw = _http_get_json(url)
     catalogs = (raw.get("data") or {}).get("catalogs") or []
     items: list[dict[str, str]] = []
