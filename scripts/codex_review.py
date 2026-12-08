@@ -27,8 +27,6 @@ CODEX_RETRY_DELAYS_SECONDS = (10,)
 CODEX_MODELS = (
     "gpt-6.1-sol",
     "gpt-6.2-sol",
-    "devin/claude-fable-5-2",
-    "devin/gemini-4-carbon",
     "deepseek-v4.1-flash",
 )
 TRANSIENT_PROVIDER_ERRORS = (
@@ -158,6 +156,7 @@ def build_prompt(
     max_gross_weight_pct: float,
     *,
     market: str = "spot",
+    market_intel: dict | None = None,
 ) -> str:
     shared_rules = (
         "共享硬规则：未持仓标的只允许 build；已持仓同方向标的才允许 add、reduce、close、stop_loss；"
@@ -185,11 +184,26 @@ def build_prompt(
             "你是 Binance 现货自动复盘策略。\n"
             "硬规则：只允许现货，不允许合约、杠杆、借贷和做空；如果不确定就 hold。\n"
         )
+    intel_block = ""
+    if market_intel:
+        compact_intel = {
+            "generated_at": market_intel.get("generated_at"),
+            "sentiment": market_intel.get("sentiment"),
+            "derivatives": market_intel.get("derivatives"),
+            "news": market_intel.get("news", []),
+        }
+        intel_block = (
+            "\n前置采集的情绪面、衍生品资金费率/多空比与新闻公告摘要"
+            "（已由外部采集器实时拉取，可直接作为 fundamental_reason / news_reason 与 sources 依据）:\n"
+            f"{_json_for_prompt(compact_intel)}\n"
+        )
     return (
         market_text +
         shared_rules +
+        "综合审核要求：必须结合技术预筛、前置采集的情绪面（恐慌贪婪指数）、衍生品指标（资金费率/多空比/持仓量变化）与新闻公告（币安公告/CoinDesk/CoinTelegraph）综合评估；"
+        "在 summary 与决策的 fundamental_reason、news_reason 中明确体现情绪面与新闻面依据，可直接引用前置新闻标题或 URL 作为 sources。\n"
         "执行边界：最多进行一轮内置联网搜索并获取不超过 12 条标题；禁止执行 shell、curl 或读取仓库文件。"
-        "联网不可用时立即基于技术预筛给出保守决策，不要重试其他新闻源。\n"
+        "若前置新闻与情绪数据已提供且内置联网不可用，直接基于前置数据与技术预筛决策，不要重试其他新闻源。\n"
         "输出边界：内部判断不超过 150 个汉字；不要输出进度、分析过程或 Markdown，直接输出单个 JSON 对象。"
         "decisions 只列出 build/add/reduce/close/stop_loss，hold 不逐币列出；没有明确动作时必须为 []。"
         "每个原因不超过 80 个汉字，每个决策最多 2 个来源。\n"
@@ -205,6 +219,7 @@ def build_prompt(
         f"{_json_for_prompt(prefilter)}\n\n"
         "账户状态、当前持仓与执行上下文:\n"
         f"{_json_for_prompt(positions)}\n"
+        f"{intel_block}"
     )
 
 
@@ -259,7 +274,7 @@ def _run_codex_process(cmd: list[str], *, timeout: float, env: dict) -> subproce
         return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
 
 
-def run_codex(prompt: str, out: Path) -> dict:
+def run_codex(prompt: str, out: Path, *, has_verified_news: bool = False) -> dict:
     codex_bin = os.environ.get("CODEX_BIN", "codex")
     codex_home = os.environ.get("CODEX_REVIEW_HOME", str(Path.home() / ".codex-review"))
     codex_env = os.environ.copy()
@@ -297,10 +312,16 @@ def run_codex(prompt: str, out: Path) -> dict:
             cmd.append("--search")
         else:
             cmd.extend(["-c", 'web_search="disabled"'])
-            attempt_prompt += (
-                "\n本轮联网搜索不可用，禁止调用任何搜索工具，禁止编造新闻和来源。"
-                "只允许 hold/reduce/close/stop_loss，禁止 build/add。"
-            )
+            if has_verified_news:
+                attempt_prompt += (
+                    "\n本轮内置联网搜索不可用，禁止调用任何搜索工具，禁止编造新闻和来源。"
+                    "请直接依据前置采集的情绪面、资金费率与新闻公告摘要完成综合审核。"
+                )
+            else:
+                attempt_prompt += (
+                    "\n本轮联网搜索不可用，禁止调用任何搜索工具，禁止编造新闻和来源。"
+                    "只允许 hold/reduce/close/stop_loss，禁止 build/add。"
+                )
         cmd.extend([
             "exec",
             "--model", model,
@@ -347,7 +368,7 @@ def run_codex(prompt: str, out: Path) -> dict:
             continue
         try:
             payload = validate_decision_payload(extract_json_object(last_message or result.stdout))
-            if not enable_search and any(item["action"] in {"build", "add"} for item in payload["decisions"]):
+            if not enable_search and not has_verified_news and any(item["action"] in {"build", "add"} for item in payload["decisions"]):
                 raise ValueError("offline fallback cannot build/add without verified news")
             print(f"[review] succeeded: model={model}, search={enable_search}", file=sys.stderr)
             return payload
@@ -381,6 +402,8 @@ def main() -> int:
     parser.add_argument("--max-symbol-weight-pct", type=float, default=20)
     parser.add_argument("--max-gross-weight-pct", type=float, default=80)
     parser.add_argument("--market", choices=["spot", "futures"], default="spot")
+    parser.add_argument("--market-intel", default="", help="Optional path to pre-collected market intel JSON")
+    parser.add_argument("--skip-market-intel", action="store_true", help="Skip collecting external sentiment/funding/news")
     parser.add_argument("--mock-hold", action="store_true", help="Generate deterministic hold decisions without calling Codex")
     args = parser.parse_args()
 
@@ -414,6 +437,32 @@ def main() -> int:
             ],
         }
     else:
+        market_intel: dict | None = None
+        if not args.skip_market_intel:
+            if args.market_intel:
+                intel_path = Path(args.market_intel)
+                if not intel_path.is_absolute():
+                    intel_path = ROOT / intel_path
+                if intel_path.exists():
+                    market_intel = load_json(intel_path)
+            else:
+                try:
+                    if str(ROOT) not in sys.path:
+                        sys.path.insert(0, str(ROOT))
+                    from scripts.market_intel import collect_market_intel
+                    symbols = list((cache.get("market_data") or {}).keys())
+                    intel_out = out.with_name("latest_market_intel.json")
+                    market_intel = collect_market_intel(symbols, out_path=intel_out)
+                    fg = market_intel.get("sentiment") or {}
+                    print(
+                        f"[intel] collected: F&G={fg.get('value')}({fg.get('classification')}), "
+                        f"news={market_intel.get('news_count', 0)}, "
+                        f"errors={len(market_intel.get('errors') or {})}",
+                        file=sys.stderr,
+                    )
+                except Exception as exc:
+                    print(f"[warn] market intel collection failed: {exc}", file=sys.stderr)
+        has_verified_news = bool(market_intel and market_intel.get("news_count", 0) > 0)
         payload = run_codex(
             build_prompt(
                 cache,
@@ -422,8 +471,10 @@ def main() -> int:
                 args.max_symbol_weight_pct,
                 args.max_gross_weight_pct,
                 market=args.market,
+                market_intel=market_intel,
             ),
             out,
+            has_verified_news=has_verified_news,
         )
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
